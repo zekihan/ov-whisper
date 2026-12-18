@@ -1,0 +1,194 @@
+"""OpenVINO GenAI Whisper engine with a priority lock between interactive and batch work."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+_LOGGER = logging.getLogger(__name__)
+
+SAMPLE_RATE = 16000
+WINDOW_S = 30.0
+MIN_CUT_S = 20.0
+CUT_FRAME_S = 0.1
+SILENCE_RMS = 0.003
+SPEECH_RMS = 0.01
+EDGE_PAD_S = 0.3
+
+
+@dataclass
+class Segment:
+    start: float
+    end: float
+    text: str
+
+
+@dataclass
+class Result:
+    text: str
+    language: str | None
+    segments: list[Segment] = field(default_factory=list)
+
+
+class PriorityLock:
+    """One holder at a time; waiting interactive callers always go before batch callers."""
+
+    def __init__(self) -> None:
+        self._cond = asyncio.Condition()
+        self._busy = False
+        self._high_waiting = 0
+
+    async def acquire(self, interactive: bool) -> None:
+        async with self._cond:
+            if interactive:
+                self._high_waiting += 1
+            try:
+                await self._cond.wait_for(lambda: not self._busy and (interactive or self._high_waiting == 0))
+            finally:
+                if interactive:
+                    self._high_waiting -= 1
+            self._busy = True
+
+    async def release(self) -> None:
+        async with self._cond:
+            self._busy = False
+            self._cond.notify_all()
+
+
+def _split_windows(audio: np.ndarray) -> list[tuple[int, int]]:
+    """Split audio into <=30 s windows, cutting at the quietest 100 ms frame after 20 s."""
+    win = int(WINDOW_S * SAMPLE_RATE)
+    min_cut = int(MIN_CUT_S * SAMPLE_RATE)
+    frame = int(CUT_FRAME_S * SAMPLE_RATE)
+    windows: list[tuple[int, int]] = []
+    start = 0
+    n = len(audio)
+    while start < n:
+        if n - start <= win:
+            windows.append((start, n))
+            break
+        region = audio[start + min_cut : start + win]
+        frames = len(region) // frame
+        energy = np.sqrt(np.mean(region[: frames * frame].reshape(frames, frame) ** 2, axis=1))
+        cut = start + min_cut + int(np.argmin(energy)) * frame + frame // 2
+        windows.append((start, cut))
+        start = cut
+    return windows
+
+
+def _trim_silence(audio: np.ndarray, start: float, end: float) -> tuple[float, float]:
+    """Pull segment edges in from leading/trailing silence so subtitles don't linger over it."""
+    frame = int(CUT_FRAME_S * SAMPLE_RATE)
+    s = int(start * SAMPLE_RATE) // frame
+    e = -(-int(end * SAMPLE_RATE) // frame)
+    frames = e - s
+    if frames <= 0:
+        return start, end
+    region = audio[s * frame : e * frame]
+    region = np.pad(region, (0, frames * frame - len(region)))
+    voiced = np.flatnonzero(np.sqrt(np.mean(region.reshape(frames, frame) ** 2, axis=1)) >= SPEECH_RMS)
+    if len(voiced) == 0:
+        return start, end
+    new_start = max(start, (s + voiced[0]) * CUT_FRAME_S - EDGE_PAD_S)
+    new_end = min(end, (s + voiced[-1] + 1) * CUT_FRAME_S + EDGE_PAD_S)
+    return new_start, max(new_end, new_start + 0.2)
+
+
+class Engine:
+    def __init__(self, model_dir: Path, device: str, cache_dir: Path, model_name: str) -> None:
+        import openvino as ov
+        import openvino_genai as og
+
+        available = ov.Core().available_devices
+        if device not in available and not any(d.startswith(device) for d in available):
+            _LOGGER.warning("Device %s not available (have %s); falling back to CPU", device, available)
+            device = "CPU"
+        self.device = device
+        self.model_name = model_name
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        started = time.monotonic()
+        self._pipe = og.WhisperPipeline(str(model_dir), device, CACHE_DIR=str(cache_dir))
+        _LOGGER.info("Loaded %s on %s in %.1fs", model_name, device, time.monotonic() - started)
+        self._lock = PriorityLock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def warmup(self) -> None:
+        self._generate(np.zeros(SAMPLE_RATE, dtype=np.float32), "en", "transcribe", False)
+
+    def _generate(self, audio: np.ndarray, language: str | None, task: str, timestamps: bool):
+        kwargs = {"task": task, "return_timestamps": timestamps}
+        if language:
+            kwargs["language"] = f"<|{language}|>"
+        return self._pipe.generate(audio, **kwargs)
+
+    async def _run(self, interactive: bool, fn, *args):
+        await self._lock.acquire(interactive)
+        try:
+            return await asyncio.get_running_loop().run_in_executor(None, fn, *args)
+        finally:
+            await self._lock.release()
+
+    async def transcribe_short(self, audio: np.ndarray, language: str | None) -> Result:
+        """Interactive transcription of a short utterance (voice commands)."""
+        started = time.monotonic()
+        res = await self._run(True, self._generate, audio, language, "transcribe", False)
+        text = " ".join(t.strip() for t in res.texts).strip()
+        _LOGGER.info(
+            "Transcribed %.1fs of audio in %.2fs (%s): %s",
+            len(audio) / SAMPLE_RATE,
+            time.monotonic() - started,
+            res.language or language,
+            text,
+        )
+        return Result(text=text, language=res.language or language)
+
+    async def transcribe_long(self, audio: np.ndarray, language: str | None, task: str) -> Result:
+        """Batch transcription with timestamps; yields to interactive work between windows."""
+        started = time.monotonic()
+        segments: list[Segment] = []
+        detected = language
+        for s, e in _split_windows(audio):
+            window = audio[s:e]
+            if float(np.sqrt(np.mean(window**2))) < SILENCE_RMS:
+                continue
+            res = await self._run(False, self._generate, window, detected, task, True)
+            detected = detected or res.language
+            offset = s / SAMPLE_RATE
+            limit = (e - s) / SAMPLE_RATE
+            for c in res.chunks or []:
+                text = c.text.strip()
+                if not text:
+                    continue
+                start = offset + max(0.0, float(c.start_ts))
+                end_ts = float(c.end_ts)
+                end = offset + (limit if end_ts < 0 or end_ts > limit else end_ts)
+                start, end = _trim_silence(audio, start, end)
+                segments.append(Segment(start=start, end=max(end, start + 0.2), text=text))
+        dur = len(audio) / SAMPLE_RATE
+        took = time.monotonic() - started
+        _LOGGER.info(
+            "Long %s of %.0fs audio in %.0fs (%.1fx realtime), %d segments",
+            task,
+            dur,
+            took,
+            dur / took if took else 0,
+            len(segments),
+        )
+        return Result(text=" ".join(s.text for s in segments), language=detected, segments=segments)
+
+    async def detect_language(self, audio: np.ndarray) -> str | None:
+        """Detect language from the loudest 30 s window of the first 10 minutes."""
+        head = audio[: 600 * SAMPLE_RATE]
+        win = int(WINDOW_S * SAMPLE_RATE)
+        best, best_rms = 0, -1.0
+        for s in range(0, max(1, len(head) - win + 1), win):
+            rms = float(np.sqrt(np.mean(head[s : s + win] ** 2))) if len(head) else 0.0
+            if rms > best_rms:
+                best, best_rms = s, rms
+        res = await self._run(False, self._generate, head[best : best + win], None, "transcribe", False)
+        return res.language

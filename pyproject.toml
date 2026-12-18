@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=80"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ov-whisper"
+dynamic = ["version"]
+description = "Whisper speech-to-text on OpenVINO for Home Assistant (Wyoming) and Bazarr (whisper-asr-webservice API)"
+license = "AGPL-3.0-only"
+requires-python = ">=3.12"
+dependencies = ["aiohttp", "huggingface_hub", "numpy", "openvino-genai", "wyoming"]
+
+[project.scripts]
+ov-whisper = "ov_whisper.__main__:main"
+
+[tool.setuptools]
+packages = ["ov_whisper"]
+
+[tool.setuptools.dynamic]
+version = { file = "VERSION" }
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "ASYNC"]

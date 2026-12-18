@@ -1,0 +1,152 @@
+import asyncio
+import unittest
+
+import numpy as np
+from aiohttp import FormData
+from aiohttp.test_utils import TestClient, TestServer
+from wyoming.asr import Transcribe, Transcript
+from wyoming.audio import AudioChunk, AudioStart, AudioStop
+from wyoming.event import Event
+from wyoming.info import AsrProgram, Attribution, Describe, Info
+
+from ov_whisper.engine import SAMPLE_RATE, Result, Segment
+from ov_whisper.http_api import build_app, format_result
+from ov_whisper.wyoming_handler import WhisperEventHandler
+
+
+class FakeEngine:
+    model_name = "fake-model"
+    device = "CPU"
+
+    def __init__(self):
+        self.calls: list[tuple] = []
+
+    async def transcribe_short(self, audio, language):
+        self.calls.append(("short", len(audio), language))
+        return Result(text="ışığı kapat", language=language or "tr")
+
+    async def transcribe_long(self, audio, language, task):
+        self.calls.append(("long", len(audio), language, task))
+        return Result(
+            text="Merhaba dünya. İkinci satır.",
+            language=language or "tr",
+            segments=[Segment(0.0, 1.5, "Merhaba dünya."), Segment(61.25, 3725.5, "İkinci satır.")],
+        )
+
+    async def detect_language(self, audio):
+        self.calls.append(("detect", len(audio)))
+        return "tr"
+
+
+def pcm(seconds: float) -> bytes:
+    return np.zeros(int(seconds * SAMPLE_RATE), dtype=np.int16).tobytes()
+
+
+class FormatTest(unittest.TestCase):
+    result = Result(
+        text="a b",
+        language="en",
+        segments=[Segment(0.0, 1.5, "a"), Segment(61.25, 3725.5, "b")],
+    )
+
+    def test_srt(self):
+        body, _ = format_result(self.result, "srt")
+        self.assertEqual(
+            body,
+            "1\n00:00:00,000 --> 00:00:01,500\na\n\n2\n00:01:01,250 --> 01:02:05,500\nb\n",
+        )
+
+    def test_vtt(self):
+        body, content_type = format_result(self.result, "vtt")
+        self.assertTrue(body.startswith("WEBVTT\n\n00:00:00.000 --> 00:00:01.500\na\n"))
+        self.assertEqual(content_type, "text/vtt")
+
+    def test_txt_is_default(self):
+        self.assertEqual(format_result(self.result, "txt")[0], "a b\n")
+        self.assertEqual(format_result(self.result, "unknown")[0], "a b\n")
+
+
+class HttpApiTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.engine = FakeEngine()
+        self.client = TestClient(TestServer(build_app(self.engine)))
+        await self.client.start_server()
+
+    async def asyncTearDown(self):
+        await self.client.close()
+
+    def form(self, data: bytes) -> FormData:
+        form = FormData()
+        form.add_field("audio_file", data, filename="audio.pcm")
+        return form
+
+    async def test_asr_srt_with_raw_pcm_like_bazarr(self):
+        resp = await self.client.post(
+            "/asr",
+            params={"task": "transcribe", "language": "tr", "output": "srt", "encode": "false", "video_file": "x.mkv"},
+            data=self.form(pcm(2)),
+        )
+        self.assertEqual(resp.status, 200)
+        self.assertIn("00:00:00,000 --> 00:00:01,500\nMerhaba dünya.", await resp.text())
+        self.assertEqual(self.engine.calls, [("long", 2 * SAMPLE_RATE, "tr", "transcribe")])
+
+    async def test_detect_language_matches_whisper_asr_webservice(self):
+        resp = await self.client.post("/detect-language", params={"encode": "false"}, data=self.form(pcm(1)))
+        self.assertEqual(await resp.json(), {"detected_language": "turkish", "language_code": "tr"})
+
+    async def test_rejects_unknown_language_and_task(self):
+        for params in ({"language": "xx"}, {"task": "summarize"}):
+            resp = await self.client.post("/asr", params={"encode": "false", **params}, data=self.form(pcm(1)))
+            self.assertEqual(resp.status, 400)
+
+    async def test_missing_audio_file(self):
+        form = FormData()
+        form.add_field("other", b"x", filename="x")
+        resp = await self.client.post("/asr", params={"encode": "false"}, data=form)
+        self.assertEqual(resp.status, 400)
+
+    async def test_health(self):
+        resp = await self.client.get("/health")
+        self.assertEqual(await resp.json(), {"status": "ok", "model": "fake-model", "device": "CPU"})
+
+
+class WyomingHandlerTest(unittest.IsolatedAsyncioTestCase):
+    async def test_transcribe_flow_and_describe(self):
+        engine = FakeEngine()
+        info = Info(
+            asr=[
+                AsrProgram(
+                    name="ov-whisper",
+                    description="",
+                    attribution=Attribution("a", "b"),
+                    installed=True,
+                    version="0",
+                    models=[],
+                )
+            ]
+        )
+        written: list[Event] = []
+        reader = asyncio.StreamReader()
+        handler = WhisperEventHandler(info, engine, "en", reader, None)
+
+        async def write_event(event):
+            written.append(event)
+
+        handler.write_event = write_event
+
+        self.assertTrue(await handler.handle_event(Describe().event()))
+        self.assertTrue(Info.is_type(written[-1].type))
+
+        self.assertTrue(await handler.handle_event(Transcribe(language="tr").event()))
+        self.assertTrue(await handler.handle_event(AudioStart(rate=48000, width=2, channels=2).event()))
+        chunk = np.zeros(48000 * 2, dtype=np.int16).tobytes()
+        self.assertTrue(await handler.handle_event(AudioChunk(rate=48000, width=2, channels=2, audio=chunk).event()))
+        self.assertFalse(await handler.handle_event(AudioStop().event()))
+
+        transcript = Transcript.from_event(written[-1])
+        self.assertEqual(transcript.text, "ışığı kapat")
+        self.assertEqual(engine.calls, [("short", SAMPLE_RATE, "tr")])
+
+
+if __name__ == "__main__":
+    unittest.main()

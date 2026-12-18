@@ -1,0 +1,60 @@
+name: Release
+on:
+  push:
+    tags: [v*]
+permissions:
+  contents: read
+concurrency:
+  group: ov-whisper-release
+  cancel-in-progress: false
+jobs:
+  decide:
+    uses: zekihan/release-workflows/.github/workflows/decide.yaml@3627cdc09a7585aeb6aa7f52c0abd68755795bbf # main
+    permissions:
+      contents: read
+      actions: read
+      packages: read
+    with:
+      mode: release
+      image: ov-whisper
+    secrets:
+      DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+      DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+  checks:
+    needs: decide
+    if: ${{ needs.decide.outputs.build == 'true' }}
+    uses: ./.github/workflows/checks.yaml
+  publish:
+    needs: [decide, checks]
+    uses: zekihan/release-workflows/.github/workflows/image.yaml@3627cdc09a7585aeb6aa7f52c0abd68755795bbf # main
+    permissions:
+      contents: read
+      packages: write
+    with:
+      image: ov-whisper
+      mode: release
+      version: ${{ needs.decide.outputs.version }}
+      fingerprint: ${{ needs.decide.outputs.fingerprint }}
+      platforms: linux/amd64
+      smoke-command: |
+        test "$(docker image inspect --format '{{.Config.User}}' local/publishing-smoke:latest)" = 65532:65532
+        docker run --rm local/publishing-smoke:latest --help >/dev/null
+        docker run --rm --entrypoint /opt/venv/bin/python local/publishing-smoke:latest -c \
+          'import openvino_genai, ov_whisper; assert ov_whisper.__version__ == "${{ needs.decide.outputs.version }}", ov_whisper.__version__'
+    secrets:
+      DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+      DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+  release:
+    needs: [decide, checks, publish]
+    uses: zekihan/release-workflows/.github/workflows/release.yaml@3627cdc09a7585aeb6aa7f52c0abd68755795bbf # main
+    permissions:
+      contents: write
+      packages: write
+    with:
+      version: ${{ needs.decide.outputs.version }}
+      image: ov-whisper
+      image-digest: ${{ needs.publish.outputs.digest }}
+      binaries: false
+    secrets:
+      DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+      DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}

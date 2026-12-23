@@ -18,8 +18,9 @@ docker run --rm --device /dev/dri -v ov-whisper:/data -p 9000:9000 -p 10300:1030
 
 `--model` takes an OpenVINO Whisper export from the Hugging Face `OpenVINO` organisation, or a local directory. Pin
 it with `--model-revision`. The model and the compiled GPU kernels are cached under `--data-dir` (default `/data`);
-once the model is cached, startup needs no network. `--device` defaults to `GPU` and falls back to `CPU` when no GPU
-is visible. `--language` sets the Wyoming default when the client sends none; otherwise Whisper detects it.
+once the model is cached, startup needs no network. Compiled models for other GPUs or drivers are removed after each
+load, so moving between nodes recompiles instead of filling the volume. `--device` defaults to `GPU` and falls back to
+`CPU` when no GPU is visible. `--language` sets the Wyoming default when the client sends none; otherwise Whisper detects it.
 
 ## GPU access
 

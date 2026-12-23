@@ -99,6 +99,25 @@ def _trim_silence(audio: np.ndarray, start: float, end: float) -> tuple[float, f
     return new_start, max(new_end, new_start + 0.2)
 
 
+def _prune_blobs(cache_dir: Path, started_at: float, maps: Path = Path("/proc/self/maps")) -> None:
+    """Delete compiled models left by other GPUs or drivers; OpenVINO never evicts them.
+
+    A blob is in use when it was loaded (memory-mapped) or compiled by this start.
+    """
+    try:
+        mapped = maps.read_text()
+        blobs = list(cache_dir.glob("*.blob"))
+        stale = [b for b in blobs if str(b) not in mapped and b.stat().st_mtime < started_at]
+        if len(stale) == len(blobs):  # nothing recognised as in use: do not guess
+            return
+        for blob in stale:
+            size = blob.stat().st_size
+            blob.unlink()
+            _LOGGER.info("Removed unused compiled model %s (%d MB)", blob.name, size // 1_000_000)
+    except OSError as err:
+        _LOGGER.warning("Could not prune %s: %s", cache_dir, err)
+
+
 class Engine:
     def __init__(self, model_dir: Path, device: str, cache_dir: Path, model_name: str) -> None:
         import openvino as ov
@@ -111,9 +130,11 @@ class Engine:
         self.device = device
         self.model_name = model_name
         cache_dir.mkdir(parents=True, exist_ok=True)
+        started_at = time.time()
         started = time.monotonic()
         self._pipe = og.WhisperPipeline(str(model_dir), device, CACHE_DIR=str(cache_dir))
         _LOGGER.info("Loaded %s on %s in %.1fs", model_name, device, time.monotonic() - started)
+        _prune_blobs(cache_dir, started_at)
         self._lock = PriorityLock()
         self._loop: asyncio.AbstractEventLoop | None = None
 

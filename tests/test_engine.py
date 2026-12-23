@@ -1,9 +1,12 @@
 import asyncio
+import os
+import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 
-from ov_whisper.engine import SAMPLE_RATE, PriorityLock, _split_windows, _trim_silence
+from ov_whisper.engine import SAMPLE_RATE, PriorityLock, _prune_blobs, _split_windows, _trim_silence
 
 
 def tone(seconds: float, amplitude: float = 0.2) -> np.ndarray:
@@ -49,6 +52,45 @@ class TrimSilenceTest(unittest.TestCase):
     def test_never_extends_beyond_original_bounds(self):
         audio = tone(10)
         self.assertEqual(_trim_silence(audio, 2.0, 6.0), (2.0, 6.0))
+
+
+class PruneBlobsTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.cache = Path(tmp.name) / "ov-cache"
+        self.cache.mkdir()
+        self.maps = Path(tmp.name) / "maps"
+        self.maps.write_text("")
+
+    def add(self, name: str, mtime: float) -> Path:
+        path = self.cache / name
+        path.write_bytes(b"x")
+        os.utime(path, (mtime, mtime))
+        return path
+
+    def names(self) -> set[str]:
+        return {p.name for p in self.cache.iterdir()}
+
+    def test_keeps_mapped_and_fresh_blobs_and_kernel_files(self):
+        mapped = self.add("1.blob", 100)
+        self.add("2.blob", 300)
+        self.add("3.blob", 100)
+        self.add("4.cl_cache", 100)
+        self.maps.write_text(f"7f00-7f01 r--p 00000000 08:00 12 {mapped}\n")
+        _prune_blobs(self.cache, 200, self.maps)
+        self.assertEqual(self.names(), {"1.blob", "2.blob", "4.cl_cache"})
+
+    def test_keeps_everything_when_no_blob_is_in_use(self):
+        self.add("1.blob", 100)
+        _prune_blobs(self.cache, 200, self.maps)
+        self.assertEqual(self.names(), {"1.blob"})
+
+    def test_unreadable_maps_do_not_stop_startup(self):
+        self.add("1.blob", 100)
+        with self.assertLogs("ov_whisper.engine", "WARNING"):
+            _prune_blobs(self.cache, 200, self.maps / "missing")
+        self.assertEqual(self.names(), {"1.blob"})
 
 
 class PriorityLockTest(unittest.IsolatedAsyncioTestCase):

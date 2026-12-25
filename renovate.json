@@ -2,5 +2,15 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "local>zekihan/renovate-config"
+  ],
+  "packageRules": [
+    {
+      "description": "httpx2 pins the exact httpcore2 version, so they must move together.",
+      "matchPackageNames": [
+        "httpx2",
+        "httpcore2"
+      ],
+      "groupName": "httpx2"
+    }
   ]
 }

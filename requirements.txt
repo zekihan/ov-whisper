@@ -356,9 +356,9 @@ httpx2==2.18.4 \
     --hash=sha256:4927c24567c854a0dc8b36fdfad0c112145d201b6471da55e033bb12a1a7f689 \
     --hash=sha256:7004a5b106745b48a99065df79d62b7718a5ae8808e50ed2dfc11b0609972e19
     # via huggingface-hub
-huggingface-hub==2.8.0 \
-    --hash=sha256:4c14389247457225fa4f2eddbf59d39ec7fa5dcaec3d5d3aa641df19f443fa3e \
-    --hash=sha256:e70940e7dda7b2c49d5bfe521d380501322ba9b96c33745318ffd902793c5ad6
+huggingface-hub==2.9.0 \
+    --hash=sha256:08e97630ce5248b617c0a686a3be71763c64a2722e985866a8100efccb8ea68e \
+    --hash=sha256:ef7a99c29ce9320f07957d608362496454dfaf1700d3e924d6a663ca762b3a35
     # via -r requirements.in
 idna==3.22 \
     --hash=sha256:136575f565152762663bf6bd8c7f11b78fc2e31c9b7bc2305c5a7bc61b7788ed \

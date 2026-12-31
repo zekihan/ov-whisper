@@ -170,6 +170,23 @@ class HttpApiTest(unittest.IsolatedAsyncioTestCase):
 
 
 class WyomingHandlerTest(unittest.IsolatedAsyncioTestCase):
+    async def test_restarted_audio_stream_resets_resampling_state(self):
+        engine = FakeEngine()
+        engine.transcribe_short = AsyncMock(return_value=Result(text="", language="en"))
+        handler = WhisperEventHandler(Info(), engine, "en", asyncio.StreamReader(), None)
+        handler.write_event = AsyncMock()
+
+        for level in (1000, 0):
+            await handler.handle_event(AudioStart(rate=8000, width=2, channels=1).event())
+            chunk = np.full(800, level, dtype=np.int16).tobytes()
+            await handler.handle_event(AudioChunk(rate=8000, width=2, channels=1, audio=chunk).event())
+        await handler.handle_event(AudioStop().event())
+
+        audio, language = engine.transcribe_short.await_args.args
+        self.assertEqual(language, "en")
+        self.assertGreater(len(audio), 0)
+        self.assertEqual(np.count_nonzero(audio), 0)
+
     async def test_transcribe_flow_and_describe(self):
         engine = FakeEngine()
         info = Info(

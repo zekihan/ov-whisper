@@ -23,6 +23,9 @@ class WhisperEventHandler(AsyncEventHandler):
         self._engine = engine
         self._default_language = default_language
         self._language = default_language
+        self._reset_audio()
+
+    def _reset_audio(self) -> None:
         self._converter = AudioChunkConverter(rate=SAMPLE_RATE, width=2, channels=1)
         self._audio = bytearray()
 
@@ -36,7 +39,7 @@ class WhisperEventHandler(AsyncEventHandler):
             return True
 
         if AudioStart.is_type(event.type):
-            self._audio.clear()
+            self._reset_audio()
             return True
 
         if AudioChunk.is_type(event.type):

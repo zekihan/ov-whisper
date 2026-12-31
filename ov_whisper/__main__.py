@@ -26,11 +26,12 @@ def _resolve_model(model: str, revision: str | None, data_dir: Path) -> Path:
     if path.is_dir():
         return path
     from huggingface_hub import snapshot_download
+    from huggingface_hub.errors import LocalEntryNotFoundError
 
     cache_dir = str(data_dir / "models")
     try:
         return Path(snapshot_download(model, revision=revision, cache_dir=cache_dir, local_files_only=True))
-    except Exception:  # not cached yet (or incomplete): fetch it
+    except LocalEntryNotFoundError:
         _LOGGER.info("Fetching %s (revision %s) into %s", model, revision or "main", cache_dir)
         return Path(snapshot_download(model, revision=revision, cache_dir=cache_dir))
 

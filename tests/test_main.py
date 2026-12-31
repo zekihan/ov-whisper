@@ -1,11 +1,13 @@
+import argparse
+import asyncio
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import call, patch
+from unittest.mock import AsyncMock, call, patch
 
 from huggingface_hub.errors import LocalEntryNotFoundError
 
-from ov_whisper.__main__ import _resolve_model
+from ov_whisper.__main__ import _main, _resolve_model
 
 
 class ResolveModelTest(unittest.TestCase):
@@ -52,6 +54,35 @@ class ResolveModelTest(unittest.TestCase):
         download.assert_called_once_with(
             self.model, revision=self.revision, cache_dir=self.cache, local_files_only=True
         )
+
+
+class StartupTest(unittest.IsolatedAsyncioTestCase):
+    async def test_http_runner_is_cleaned_up_on_partial_startup(self):
+        args = argparse.Namespace(
+            model="fixture",
+            model_revision=None,
+            data_dir=Path("."),
+            device="CPU",
+            http_host="test",
+            http_port=0,
+            wyoming_uri="fixture",
+            language=None,
+        )
+        with (
+            patch("ov_whisper.__main__._resolve_model"),
+            patch("ov_whisper.__main__.Engine"),
+            patch("ov_whisper.__main__.web.AppRunner") as runner,
+            patch("ov_whisper.__main__.web.TCPSite") as site,
+            patch("ov_whisper.__main__.AsyncServer.from_uri", side_effect=ValueError("configuration")),
+        ):
+            for failure, error in (("setup", OSError), ("start", asyncio.CancelledError), ("wyoming", ValueError)):
+                with self.subTest(failure=failure):
+                    runner.return_value.setup = AsyncMock(side_effect=error if failure == "setup" else None)
+                    runner.return_value.cleanup = AsyncMock()
+                    site.return_value.start = AsyncMock(side_effect=error if failure == "start" else None)
+                    with self.assertRaises(error):
+                        await _main(args)
+                    runner.return_value.cleanup.assert_awaited_once()
 
 
 if __name__ == "__main__":

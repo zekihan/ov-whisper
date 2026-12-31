@@ -65,13 +65,13 @@ async def _main(args: argparse.Namespace) -> None:
     )
 
     runner = web.AppRunner(build_app(engine), access_log=None)
-    await runner.setup()
-    await web.TCPSite(runner, args.http_host, args.http_port).start()
-    _LOGGER.info("HTTP API listening on %s:%s", args.http_host, args.http_port)
-
-    server = AsyncServer.from_uri(args.wyoming_uri)
-    _LOGGER.info("Wyoming server listening on %s", args.wyoming_uri)
     try:
+        await runner.setup()
+        await web.TCPSite(runner, args.http_host, args.http_port).start()
+        _LOGGER.info("HTTP API listening on %s:%s", args.http_host, args.http_port)
+
+        server = AsyncServer.from_uri(args.wyoming_uri)
+        _LOGGER.info("Wyoming server listening on %s", args.wyoming_uri)
         await server.run(partial(WhisperEventHandler, info, engine, args.language))
     finally:
         await runner.cleanup()

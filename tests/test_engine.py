@@ -1,5 +1,6 @@
 import asyncio
 import os
+import sys
 import tempfile
 import unittest
 from concurrent.futures import Future
@@ -93,6 +94,24 @@ class PruneBlobsTest(unittest.TestCase):
         with self.assertLogs("ov_whisper.engine", "WARNING"):
             _prune_blobs(self.cache, 200, self.maps / "missing")
         self.assertEqual(self.names(), {"1.blob"})
+
+
+class DeviceTest(unittest.TestCase):
+    def test_device_selection_respects_index_boundaries(self):
+        ov, genai = Mock(), Mock()
+        ov.Core.return_value.available_devices = ["CPU", "GPU.0", "GPU.10"]
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(sys.modules, openvino=ov, openvino_genai=genai),
+            patch("ov_whisper.engine._prune_blobs"),
+        ):
+            root = Path(tmp)
+            for device in ("GPU", "GPU.0", "GPU.10"):
+                self.assertEqual(Engine(root, device, root, "fixture").device, device)
+            with self.assertLogs("ov_whisper.engine", "WARNING"):
+                engine = Engine(root, "GPU.1", root, "fixture")
+                self.assertEqual(engine.device, "CPU")
+            genai.WhisperPipeline.assert_called_with(tmp, "CPU", CACHE_DIR=tmp)
 
 
 class EngineTest(unittest.IsolatedAsyncioTestCase):

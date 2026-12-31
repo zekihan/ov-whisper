@@ -124,7 +124,7 @@ class Engine:
         import openvino_genai as og
 
         available = ov.Core().available_devices
-        if device not in available and not any(d.startswith(device) for d in available):
+        if device not in available and not any(d.startswith(f"{device}.") for d in available):
             _LOGGER.warning("Device %s not available (have %s); falling back to CPU", device, available)
             device = "CPU"
         self.device = device

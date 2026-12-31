@@ -204,6 +204,14 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
                 await self.engine._run(False, self.engine._generate)
         self.assertEqual(await asyncio.wait_for(self.engine._run(True, str, 1), timeout=1), "1")
 
+    async def test_already_finished_worker_releases_lock_before_returning(self):
+        loop = asyncio.get_running_loop()
+        worker = loop.create_future()
+        worker.set_result("ready")
+        with patch.object(loop, "run_in_executor", return_value=worker):
+            self.assertEqual(await self.engine._run(True, str, "ready"), "ready")
+            self.assertFalse(self.engine._lock._busy)
+
 
 class PriorityLockTest(unittest.IsolatedAsyncioTestCase):
     async def test_interactive_waiter_goes_before_batch_waiter(self):

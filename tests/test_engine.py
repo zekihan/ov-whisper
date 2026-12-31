@@ -2,8 +2,9 @@ import asyncio
 import os
 import sys
 import tempfile
+import threading
 import unittest
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -211,6 +212,24 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(loop, "run_in_executor", return_value=worker):
             self.assertEqual(await self.engine._run(True, str, "ready"), "ready")
             self.assertFalse(self.engine._lock._busy)
+
+    async def test_cancelling_before_executor_starts_skips_inference(self):
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        release = threading.Event()
+        occupied = loop.run_in_executor(None, release.wait, 3)
+        generate = Mock()
+        try:
+            pending = asyncio.create_task(self.engine._run(False, generate))
+            await asyncio.sleep(0)
+            pending.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(pending, timeout=1)
+        finally:
+            release.set()
+        self.assertTrue(await occupied)
+        await asyncio.wait_for(self.engine._run(True, str, "next"), timeout=1)
+        generate.assert_not_called()
 
 
 class PriorityLockTest(unittest.IsolatedAsyncioTestCase):

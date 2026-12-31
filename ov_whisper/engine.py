@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -167,6 +168,11 @@ class Engine:
 
     async def _run(self, interactive: bool, fn, *args):
         loop = asyncio.get_running_loop()
+        cancelled = threading.Event()
+
+        def run():
+            if not cancelled.is_set():
+                return fn(*args)
 
         def finish_cancelled(future: asyncio.Future) -> None:
             # A cancelled caller can leave the worker running, with no one awaiting a late error.
@@ -175,17 +181,16 @@ class Engine:
                 future.exception()
 
         await self._lock.acquire(interactive)
-        deferred = False
         try:
-            worker = loop.run_in_executor(None, fn, *args)
+            worker = loop.run_in_executor(None, run)
             try:
                 return await asyncio.shield(worker)
             except asyncio.CancelledError:
+                cancelled.set()
                 worker.add_done_callback(finish_cancelled)
-                deferred = True
                 raise
         finally:
-            if not deferred:
+            if not cancelled.is_set():
                 await self._lock.release()
 
     async def transcribe_short(self, audio: np.ndarray, language: str | None) -> Result:

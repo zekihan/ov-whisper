@@ -131,6 +131,26 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await self.engine.detect_language(silence(0)))
         self.engine._pipe.generate.assert_not_called()
 
+    async def test_language_detection_uses_the_loudest_full_window(self):
+        self.engine._pipe.generate.return_value = Mock(language="tr")
+        for before, speech, after in ((30, 12, 0), (15, 30, 15), (37, 30, 11), (0, 4, 0)):
+            with self.subTest(before=before, speech=speech, after=after):
+                audio = silence(before + speech + after)
+                audio[before * SAMPLE_RATE : (before + speech) * SAMPLE_RATE] = 0.25
+                self.assertEqual(await self.engine.detect_language(audio), "tr")
+                selected = self.engine._pipe.generate.call_args.args[0]
+                self.assertEqual(len(selected), min(len(audio), 30 * SAMPLE_RATE))
+                self.assertEqual(np.count_nonzero(selected), speech * SAMPLE_RATE)
+
+    async def test_language_detection_stops_at_ten_minutes(self):
+        self.engine._pipe.generate.return_value = Mock(language="tr")
+        with patch("ov_whisper.engine.SAMPLE_RATE", 10):
+            audio = np.zeros(6300, dtype=np.float32)
+            audio[5700:6000] = 0.25
+            audio[6000:] = 0.75
+            await self.engine.detect_language(audio)
+            np.testing.assert_array_equal(self.engine._pipe.generate.call_args.args[0], audio[5700:6000])
+
     async def test_cancelled_request_holds_lock_until_worker_finishes(self):
         worker = Future()
         worker.set_running_or_notify_cancel()

@@ -81,6 +81,24 @@ def _split_windows(audio: np.ndarray) -> list[tuple[int, int]]:
     return windows
 
 
+def _loudest_window(audio: np.ndarray) -> np.ndarray:
+    """Find the highest-energy 30 s interval, including windows between block boundaries."""
+    win = int(WINDOW_S * SAMPLE_RATE)
+    best = 0
+    energy = peak = 0.0
+    # Track energy relative to the first window, one block at a time to bound temporary storage.
+    for start in range(0, len(audio) - win, win):
+        incoming = audio[start + win : start + 2 * win]
+        outgoing = audio[start : start + len(incoming)]
+        changes = np.cumsum(incoming**2 - outgoing**2, dtype=np.float64)
+        index = int(np.argmax(changes))
+        if energy + changes[index] > peak:
+            peak = energy + changes[index]
+            best = start + index + 1
+        energy += changes[-1]
+    return audio[best : best + win]
+
+
 def _trim_silence(audio: np.ndarray, start: float, end: float) -> tuple[float, float]:
     """Pull segment edges in from leading/trailing silence so subtitles don't linger over it."""
     frame = int(CUT_FRAME_S * SAMPLE_RATE)
@@ -219,12 +237,6 @@ class Engine:
         """Detect language from the loudest 30 s window of the first 10 minutes."""
         if not len(audio):
             return None
-        head = audio[: 600 * SAMPLE_RATE]
-        win = int(WINDOW_S * SAMPLE_RATE)
-        best, best_rms = 0, -1.0
-        for s in range(0, max(1, len(head) - win + 1), win):
-            rms = float(np.sqrt(np.mean(head[s : s + win] ** 2)))
-            if rms > best_rms:
-                best, best_rms = s, rms
-        res = await self._run(False, self._generate, head[best : best + win], None, "transcribe", False)
+        window = await asyncio.to_thread(_loudest_window, audio[: 600 * SAMPLE_RATE])
+        res = await self._run(False, self._generate, window, None, "transcribe", False)
         return res.language

@@ -114,7 +114,7 @@ def _trim_silence(audio: np.ndarray, start: float, end: float) -> tuple[float, f
         return start, end
     new_start = max(start, (s + voiced[0]) * CUT_FRAME_S - EDGE_PAD_S)
     new_end = min(end, (s + voiced[-1] + 1) * CUT_FRAME_S + EDGE_PAD_S)
-    return new_start, max(new_end, new_start + 0.2)
+    return new_start, new_end
 
 
 def _prune_blobs(cache_dir: Path, started_at: float, maps: Path = Path("/proc/self/maps")) -> None:
@@ -211,16 +211,20 @@ class Engine:
             res = await self._run(False, self._generate, window, detected, task, True)
             detected = detected or res.language
             offset = s / SAMPLE_RATE
-            limit = (e - s) / SAMPLE_RATE
+            window_end = e / SAMPLE_RATE
             for c in res.chunks or []:
                 text = c.text.strip()
                 if not text:
                     continue
                 start = offset + max(0.0, float(c.start_ts))
+                if start >= window_end:
+                    continue
                 end_ts = float(c.end_ts)
-                end = offset + (limit if end_ts < 0 or end_ts > limit else end_ts)
+                end = window_end if end_ts < 0 else min(window_end, offset + end_ts)
+                if end <= start:
+                    end = min(window_end, start + 0.2)
                 start, end = _trim_silence(audio, start, end)
-                segments.append(Segment(start=start, end=max(end, start + 0.2), text=text))
+                segments.append(Segment(start=start, end=end, text=text))
         dur = len(audio) / SAMPLE_RATE
         took = time.monotonic() - started
         _LOGGER.info(

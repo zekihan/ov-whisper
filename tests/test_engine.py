@@ -55,6 +55,7 @@ class TrimSilenceTest(unittest.TestCase):
     def test_never_extends_beyond_original_bounds(self):
         audio = tone(10)
         self.assertEqual(_trim_silence(audio, 2.0, 6.0), (2.0, 6.0))
+        self.assertEqual(_trim_silence(audio, 0.92, 1.0), (0.92, 1.0))
 
 
 class PruneBlobsTest(unittest.TestCase):
@@ -130,6 +131,30 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
         self.engine._pipe.generate.return_value = Mock(language="en")
         self.assertIsNone(await self.engine.detect_language(silence(0)))
         self.engine._pipe.generate.assert_not_called()
+
+    async def test_short_cues_stay_inside_their_original_intervals(self):
+        self.engine._pipe.generate.return_value = Mock(
+            language="en",
+            chunks=[
+                Mock(start_ts=0.8, end_ts=0.92, text="one"),
+                Mock(start_ts=0.92, end_ts=-1.0, text="two"),
+            ],
+        )
+        result = await self.engine.transcribe_long(tone(1), None, "transcribe")
+        self.assertEqual(result.text, "one two")
+        self.assertEqual([(s.start, s.end) for s in result.segments], [(0.8, 0.92), (0.92, 1.0)])
+
+    async def test_fallback_cue_length_is_bounded_by_the_window(self):
+        self.engine._pipe.generate.return_value = Mock(
+            language="en",
+            chunks=[
+                Mock(start_ts=0.5, end_ts=0.5, text="one"),
+                Mock(start_ts=0.9, end_ts=0.9, text="two"),
+                Mock(start_ts=1.0, end_ts=1.2, text="outside"),
+            ],
+        )
+        result = await self.engine.transcribe_long(tone(1), None, "transcribe")
+        self.assertEqual([(s.start, s.end) for s in result.segments], [(0.5, 0.7), (0.9, 1.0)])
 
     async def test_language_detection_uses_the_loudest_full_window(self):
         self.engine._pipe.generate.return_value = Mock(language="tr")

@@ -2,11 +2,13 @@ import asyncio
 import os
 import tempfile
 import unittest
+from concurrent.futures import Future
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 import numpy as np
 
-from ov_whisper.engine import SAMPLE_RATE, PriorityLock, _prune_blobs, _split_windows, _trim_silence
+from ov_whisper.engine import SAMPLE_RATE, Engine, PriorityLock, _prune_blobs, _split_windows, _trim_silence
 
 
 def tone(seconds: float, amplitude: float = 0.2) -> np.ndarray:
@@ -91,6 +93,41 @@ class PruneBlobsTest(unittest.TestCase):
         with self.assertLogs("ov_whisper.engine", "WARNING"):
             _prune_blobs(self.cache, 200, self.maps / "missing")
         self.assertEqual(self.names(), {"1.blob"})
+
+
+class EngineTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.engine = Engine.__new__(Engine)
+        self.engine._lock = PriorityLock()
+        self.engine._pipe = Mock()
+
+    async def test_cancelled_request_holds_lock_until_worker_finishes(self):
+        worker = Future()
+        worker.set_running_or_notify_cancel()
+        loop = asyncio.get_running_loop()
+        second = loop.create_future()
+        second.set_result("ready")
+        with patch.object(loop, "run_in_executor", side_effect=[asyncio.wrap_future(worker), second]) as submit:
+            batch = asyncio.create_task(self.engine._run(False, self.engine._generate))
+            await asyncio.sleep(0)
+            submit.assert_called_once()
+            batch.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(batch, timeout=1)
+
+            voice = asyncio.create_task(self.engine._run(True, self.engine._generate))
+            await asyncio.sleep(0)
+            self.assertTrue(worker.running())
+            self.assertEqual(submit.call_count, 1)
+            worker.set_exception(RuntimeError("late worker failure"))
+            self.assertEqual(await asyncio.wait_for(voice, timeout=1), "ready")
+
+    async def test_failed_submission_releases_lock(self):
+        loop = asyncio.get_running_loop()
+        with patch.object(loop, "run_in_executor", side_effect=RuntimeError("submission failed")):
+            with self.assertRaisesRegex(RuntimeError, "submission failed"):
+                await self.engine._run(False, self.engine._generate)
+        self.assertEqual(await asyncio.wait_for(self.engine._run(True, str, 1), timeout=1), "1")
 
 
 class PriorityLockTest(unittest.IsolatedAsyncioTestCase):

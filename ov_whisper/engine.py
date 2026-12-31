@@ -148,11 +148,22 @@ class Engine:
         return self._pipe.generate(audio, **kwargs)
 
     async def _run(self, interactive: bool, fn, *args):
+        loop = asyncio.get_running_loop()
         await self._lock.acquire(interactive)
         try:
-            return await asyncio.get_running_loop().run_in_executor(None, fn, *args)
-        finally:
+            worker = loop.run_in_executor(None, fn, *args)
+        except BaseException:
             await self._lock.release()
+            raise
+
+        def finished(future: asyncio.Future) -> None:
+            # A cancelled caller can leave the worker running, with no one awaiting a late error.
+            loop.create_task(self._lock.release())
+            if not future.cancelled():
+                future.exception()
+
+        worker.add_done_callback(finished)
+        return await asyncio.shield(worker)
 
     async def transcribe_short(self, audio: np.ndarray, language: str | None) -> Result:
         """Interactive transcription of a short utterance (voice commands)."""

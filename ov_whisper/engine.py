@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -81,6 +82,24 @@ def _split_windows(audio: np.ndarray) -> list[tuple[int, int]]:
     return windows
 
 
+def _loudest_window(audio: np.ndarray) -> np.ndarray:
+    """Find the highest-energy 30 s interval, including windows between block boundaries."""
+    win = int(WINDOW_S * SAMPLE_RATE)
+    best = 0
+    energy = peak = 0.0
+    # Track energy relative to the first window, one block at a time to bound temporary storage.
+    for start in range(0, len(audio) - win, win):
+        incoming = audio[start + win : start + 2 * win]
+        outgoing = audio[start : start + len(incoming)]
+        changes = np.cumsum(incoming**2 - outgoing**2, dtype=np.float64)
+        index = int(np.argmax(changes))
+        if energy + changes[index] > peak:
+            peak = energy + changes[index]
+            best = start + index + 1
+        energy += changes[-1]
+    return audio[best : best + win]
+
+
 def _trim_silence(audio: np.ndarray, start: float, end: float) -> tuple[float, float]:
     """Pull segment edges in from leading/trailing silence so subtitles don't linger over it."""
     frame = int(CUT_FRAME_S * SAMPLE_RATE)
@@ -96,7 +115,7 @@ def _trim_silence(audio: np.ndarray, start: float, end: float) -> tuple[float, f
         return start, end
     new_start = max(start, (s + voiced[0]) * CUT_FRAME_S - EDGE_PAD_S)
     new_end = min(end, (s + voiced[-1] + 1) * CUT_FRAME_S + EDGE_PAD_S)
-    return new_start, max(new_end, new_start + 0.2)
+    return new_start, new_end
 
 
 def _prune_blobs(cache_dir: Path, started_at: float, maps: Path = Path("/proc/self/maps")) -> None:
@@ -124,7 +143,7 @@ class Engine:
         import openvino_genai as og
 
         available = ov.Core().available_devices
-        if device not in available and not any(d.startswith(device) for d in available):
+        if device not in available and not any(d.startswith(f"{device}.") for d in available):
             _LOGGER.warning("Device %s not available (have %s); falling back to CPU", device, available)
             device = "CPU"
         self.device = device
@@ -148,14 +167,36 @@ class Engine:
         return self._pipe.generate(audio, **kwargs)
 
     async def _run(self, interactive: bool, fn, *args):
+        loop = asyncio.get_running_loop()
+        cancelled = threading.Event()
+
+        def run():
+            if not cancelled.is_set():
+                return fn(*args)
+
+        def finish_cancelled(future: asyncio.Future) -> None:
+            # A cancelled caller can leave the worker running, with no one awaiting a late error.
+            loop.create_task(self._lock.release())
+            if not future.cancelled():
+                future.exception()
+
         await self._lock.acquire(interactive)
         try:
-            return await asyncio.get_running_loop().run_in_executor(None, fn, *args)
+            worker = loop.run_in_executor(None, run)
+            try:
+                return await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                cancelled.set()
+                worker.add_done_callback(finish_cancelled)
+                raise
         finally:
-            await self._lock.release()
+            if not cancelled.is_set():
+                await self._lock.release()
 
     async def transcribe_short(self, audio: np.ndarray, language: str | None) -> Result:
         """Interactive transcription of a short utterance (voice commands)."""
+        if not len(audio):
+            return Result(text="", language=language)
         started = time.monotonic()
         res = await self._run(True, self._generate, audio, language, "transcribe", False)
         text = " ".join(t.strip() for t in res.texts).strip()
@@ -180,16 +221,20 @@ class Engine:
             res = await self._run(False, self._generate, window, detected, task, True)
             detected = detected or res.language
             offset = s / SAMPLE_RATE
-            limit = (e - s) / SAMPLE_RATE
+            window_end = e / SAMPLE_RATE
             for c in res.chunks or []:
                 text = c.text.strip()
                 if not text:
                     continue
                 start = offset + max(0.0, float(c.start_ts))
+                if start >= window_end:
+                    continue
                 end_ts = float(c.end_ts)
-                end = offset + (limit if end_ts < 0 or end_ts > limit else end_ts)
+                end = window_end if end_ts < 0 else min(window_end, offset + end_ts)
+                if end <= start:
+                    end = min(window_end, start + 0.2)
                 start, end = _trim_silence(audio, start, end)
-                segments.append(Segment(start=start, end=max(end, start + 0.2), text=text))
+                segments.append(Segment(start=start, end=end, text=text))
         dur = len(audio) / SAMPLE_RATE
         took = time.monotonic() - started
         _LOGGER.info(
@@ -204,12 +249,8 @@ class Engine:
 
     async def detect_language(self, audio: np.ndarray) -> str | None:
         """Detect language from the loudest 30 s window of the first 10 minutes."""
-        head = audio[: 600 * SAMPLE_RATE]
-        win = int(WINDOW_S * SAMPLE_RATE)
-        best, best_rms = 0, -1.0
-        for s in range(0, max(1, len(head) - win + 1), win):
-            rms = float(np.sqrt(np.mean(head[s : s + win] ** 2))) if len(head) else 0.0
-            if rms > best_rms:
-                best, best_rms = s, rms
-        res = await self._run(False, self._generate, head[best : best + win], None, "transcribe", False)
+        if not len(audio):
+            return None
+        window = await asyncio.to_thread(_loudest_window, audio[: 600 * SAMPLE_RATE])
+        res = await self._run(False, self._generate, window, None, "transcribe", False)
         return res.language

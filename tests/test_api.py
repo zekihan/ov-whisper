@@ -1,5 +1,6 @@
 import asyncio
 import unittest
+from unittest.mock import AsyncMock, Mock, patch
 
 import numpy as np
 from aiohttp import FormData
@@ -10,7 +11,7 @@ from wyoming.event import Event
 from wyoming.info import AsrProgram, Attribution, Describe, Info
 
 from ov_whisper.engine import SAMPLE_RATE, Result, Segment
-from ov_whisper.http_api import build_app, format_result
+from ov_whisper.http_api import _decode_with_ffmpeg, build_app, format_result
 from ov_whisper.wyoming_handler import WhisperEventHandler
 
 
@@ -61,9 +62,59 @@ class FormatTest(unittest.TestCase):
         self.assertTrue(body.startswith("WEBVTT\n\n00:00:00.000 --> 00:00:01.500\na\n"))
         self.assertEqual(content_type, "text/vtt")
 
+    def test_tsv_rounds_to_the_same_milliseconds_as_srt(self):
+        result = Result(text="a", language="en", segments=[Segment(1.001, 2.002, "a")])
+        body, content_type = format_result(result, "tsv")
+        self.assertEqual(body, "start\tend\ttext\n1001\t2002\ta\n")
+        self.assertEqual(content_type, "text/tab-separated-values")
+        self.assertIn("00:00:01,001 --> 00:00:02,002", format_result(result, "srt")[0])
+
     def test_txt_is_default(self):
         self.assertEqual(format_result(self.result, "txt")[0], "a b\n")
         self.assertEqual(format_result(self.result, "unknown")[0], "a b\n")
+
+
+class DecoderTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.proc = Mock(returncode=None, wait=AsyncMock())
+        self.enterContext(patch("ov_whisper.http_api.shutil.which", return_value="ffmpeg"))
+        self.enterContext(patch("ov_whisper.http_api.asyncio.create_subprocess_exec", return_value=self.proc))
+
+    async def test_completed_decode_returns_pcm(self):
+        self.proc.communicate = AsyncMock(return_value=(pcm(1), b""))
+        self.proc.returncode = 0
+        self.assertEqual(await _decode_with_ffmpeg(b"fixture"), pcm(1))
+        self.proc.communicate.assert_awaited_once_with(b"fixture")
+        self.proc.kill.assert_not_called()
+
+    async def test_cancelled_decode_stops_and_drains_decoder(self):
+        started = asyncio.Event()
+        killed = asyncio.Event()
+        drained = asyncio.Event()
+
+        async def communicate(data):
+            started.set()
+            await killed.wait()
+            drained.set()
+            return b"", b""
+
+        self.proc.communicate = communicate
+        self.proc.kill.side_effect = killed.set
+        task = asyncio.create_task(_decode_with_ffmpeg(b"fixture"))
+        await asyncio.wait_for(started.wait(), timeout=1)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=1)
+        self.proc.kill.assert_called_once()
+        self.assertTrue(drained.is_set())
+        self.proc.wait.assert_awaited_once()
+
+    async def test_exit_during_cleanup_preserves_pipe_error(self):
+        self.proc.communicate = AsyncMock(side_effect=OSError("pipe error"))
+        self.proc.kill.side_effect = ProcessLookupError
+        with self.assertRaisesRegex(OSError, "pipe error"):
+            await _decode_with_ffmpeg(b"fixture")
+        self.proc.wait.assert_awaited_once()
 
 
 class HttpApiTest(unittest.IsolatedAsyncioTestCase):
@@ -105,12 +156,37 @@ class HttpApiTest(unittest.IsolatedAsyncioTestCase):
         resp = await self.client.post("/asr", params={"encode": "false"}, data=form)
         self.assertEqual(resp.status, 400)
 
+    async def test_empty_decoded_audio_never_reaches_inference(self):
+        with patch("ov_whisper.http_api._decode_with_ffmpeg", return_value=b""):
+            for endpoint in ("/asr", "/detect-language"):
+                with self.subTest(endpoint=endpoint):
+                    resp = await self.client.post(endpoint, data=self.form(b"empty container"))
+                    self.assertEqual(resp.status, 400)
+        self.assertEqual(self.engine.calls, [])
+
     async def test_health(self):
         resp = await self.client.get("/health")
         self.assertEqual(await resp.json(), {"status": "ok", "model": "fake-model", "device": "CPU"})
 
 
 class WyomingHandlerTest(unittest.IsolatedAsyncioTestCase):
+    async def test_restarted_audio_stream_resets_resampling_state(self):
+        engine = FakeEngine()
+        engine.transcribe_short = AsyncMock(return_value=Result(text="", language="en"))
+        handler = WhisperEventHandler(Info(), engine, "en", asyncio.StreamReader(), None)
+        handler.write_event = AsyncMock()
+
+        for level in (1000, 0):
+            await handler.handle_event(AudioStart(rate=8000, width=2, channels=1).event())
+            chunk = np.full(800, level, dtype=np.int16).tobytes()
+            await handler.handle_event(AudioChunk(rate=8000, width=2, channels=1, audio=chunk).event())
+        await handler.handle_event(AudioStop().event())
+
+        audio, language = engine.transcribe_short.await_args.args
+        self.assertEqual(language, "en")
+        self.assertGreater(len(audio), 0)
+        self.assertEqual(np.count_nonzero(audio), 0)
+
     async def test_transcribe_flow_and_describe(self):
         engine = FakeEngine()
         info = Info(

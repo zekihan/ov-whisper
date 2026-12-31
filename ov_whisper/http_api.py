@@ -40,7 +40,7 @@ def format_result(result: Result, output: str) -> tuple[str, str]:
         return body, "text/vtt"
     if output == "tsv":
         body = "start\tend\ttext\n" + "".join(
-            f"{int(s.start * 1000)}\t{int(s.end * 1000)}\t{s.text}\n" for s in result.segments
+            f"{round(s.start * 1000)}\t{round(s.end * 1000)}\t{s.text}\n" for s in result.segments
         )
         return body, "text/tab-separated-values"
     if output == "json":

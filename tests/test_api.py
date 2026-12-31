@@ -62,6 +62,13 @@ class FormatTest(unittest.TestCase):
         self.assertTrue(body.startswith("WEBVTT\n\n00:00:00.000 --> 00:00:01.500\na\n"))
         self.assertEqual(content_type, "text/vtt")
 
+    def test_tsv_rounds_to_the_same_milliseconds_as_srt(self):
+        result = Result(text="a", language="en", segments=[Segment(1.001, 2.002, "a")])
+        body, content_type = format_result(result, "tsv")
+        self.assertEqual(body, "start\tend\ttext\n1001\t2002\ta\n")
+        self.assertEqual(content_type, "text/tab-separated-values")
+        self.assertIn("00:00:01,001 --> 00:00:02,002", format_result(result, "srt")[0])
+
     def test_txt_is_default(self):
         self.assertEqual(format_result(self.result, "txt")[0], "a b\n")
         self.assertEqual(format_result(self.result, "unknown")[0], "a b\n")

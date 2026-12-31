@@ -1,5 +1,6 @@
 import asyncio
 import unittest
+from unittest.mock import AsyncMock, Mock, patch
 
 import numpy as np
 from aiohttp import FormData
@@ -10,7 +11,7 @@ from wyoming.event import Event
 from wyoming.info import AsrProgram, Attribution, Describe, Info
 
 from ov_whisper.engine import SAMPLE_RATE, Result, Segment
-from ov_whisper.http_api import build_app, format_result
+from ov_whisper.http_api import _decode_with_ffmpeg, build_app, format_result
 from ov_whisper.wyoming_handler import WhisperEventHandler
 
 
@@ -64,6 +65,49 @@ class FormatTest(unittest.TestCase):
     def test_txt_is_default(self):
         self.assertEqual(format_result(self.result, "txt")[0], "a b\n")
         self.assertEqual(format_result(self.result, "unknown")[0], "a b\n")
+
+
+class DecoderTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.proc = Mock(returncode=None, wait=AsyncMock())
+        self.enterContext(patch("ov_whisper.http_api.shutil.which", return_value="ffmpeg"))
+        self.enterContext(patch("ov_whisper.http_api.asyncio.create_subprocess_exec", return_value=self.proc))
+
+    async def test_completed_decode_returns_pcm(self):
+        self.proc.communicate = AsyncMock(return_value=(pcm(1), b""))
+        self.proc.returncode = 0
+        self.assertEqual(await _decode_with_ffmpeg(b"fixture"), pcm(1))
+        self.proc.communicate.assert_awaited_once_with(b"fixture")
+        self.proc.kill.assert_not_called()
+
+    async def test_cancelled_decode_stops_and_drains_decoder(self):
+        started = asyncio.Event()
+        killed = asyncio.Event()
+        drained = asyncio.Event()
+
+        async def communicate(data):
+            started.set()
+            await killed.wait()
+            drained.set()
+            return b"", b""
+
+        self.proc.communicate = communicate
+        self.proc.kill.side_effect = killed.set
+        task = asyncio.create_task(_decode_with_ffmpeg(b"fixture"))
+        await asyncio.wait_for(started.wait(), timeout=1)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=1)
+        self.proc.kill.assert_called_once()
+        self.assertTrue(drained.is_set())
+        self.proc.wait.assert_awaited_once()
+
+    async def test_exit_during_cleanup_preserves_pipe_error(self):
+        self.proc.communicate = AsyncMock(side_effect=OSError("pipe error"))
+        self.proc.kill.side_effect = ProcessLookupError
+        with self.assertRaisesRegex(OSError, "pipe error"):
+            await _decode_with_ffmpeg(b"fixture")
+        self.proc.wait.assert_awaited_once()
 
 
 class HttpApiTest(unittest.IsolatedAsyncioTestCase):

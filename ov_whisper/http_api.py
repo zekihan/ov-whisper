@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import shutil
+from contextlib import suppress
 
 import numpy as np
 from aiohttp import web
@@ -82,7 +83,17 @@ async def _decode_with_ffmpeg(data: bytes) -> bytes:
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    out, err = await proc.communicate(data)
+    # Keep the pipe readers alive until the child exits, even if the request is cancelled.
+    communication = asyncio.create_task(proc.communicate(data))
+    try:
+        out, err = await asyncio.shield(communication)
+    except BaseException:
+        if proc.returncode is None:
+            with suppress(ProcessLookupError):
+                proc.kill()
+        await asyncio.gather(communication, return_exceptions=True)
+        await proc.wait()
+        raise
     if proc.returncode != 0:
         raise web.HTTPBadRequest(text=f"ffmpeg failed: {err.decode(errors='replace')[-500:]}")
     return out

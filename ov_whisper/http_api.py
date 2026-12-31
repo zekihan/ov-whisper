@@ -111,6 +111,8 @@ async def _read_audio(request: web.Request) -> np.ndarray:
         data = await _decode_with_ffmpeg(data)
     if len(data) % 2:
         data = data[:-1]
+    if not data:
+        raise web.HTTPBadRequest(text="no audio samples")
     return np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
 
 

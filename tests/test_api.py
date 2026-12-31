@@ -149,6 +149,14 @@ class HttpApiTest(unittest.IsolatedAsyncioTestCase):
         resp = await self.client.post("/asr", params={"encode": "false"}, data=form)
         self.assertEqual(resp.status, 400)
 
+    async def test_empty_decoded_audio_never_reaches_inference(self):
+        with patch("ov_whisper.http_api._decode_with_ffmpeg", return_value=b""):
+            for endpoint in ("/asr", "/detect-language"):
+                with self.subTest(endpoint=endpoint):
+                    resp = await self.client.post(endpoint, data=self.form(b"empty container"))
+                    self.assertEqual(resp.status, 400)
+        self.assertEqual(self.engine.calls, [])
+
     async def test_health(self):
         resp = await self.client.get("/health")
         self.assertEqual(await resp.json(), {"status": "ok", "model": "fake-model", "device": "CPU"})

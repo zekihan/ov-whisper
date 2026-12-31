@@ -167,6 +167,8 @@ class Engine:
 
     async def transcribe_short(self, audio: np.ndarray, language: str | None) -> Result:
         """Interactive transcription of a short utterance (voice commands)."""
+        if not len(audio):
+            return Result(text="", language=language)
         started = time.monotonic()
         res = await self._run(True, self._generate, audio, language, "transcribe", False)
         text = " ".join(t.strip() for t in res.texts).strip()
@@ -215,11 +217,13 @@ class Engine:
 
     async def detect_language(self, audio: np.ndarray) -> str | None:
         """Detect language from the loudest 30 s window of the first 10 minutes."""
+        if not len(audio):
+            return None
         head = audio[: 600 * SAMPLE_RATE]
         win = int(WINDOW_S * SAMPLE_RATE)
         best, best_rms = 0, -1.0
         for s in range(0, max(1, len(head) - win + 1), win):
-            rms = float(np.sqrt(np.mean(head[s : s + win] ** 2))) if len(head) else 0.0
+            rms = float(np.sqrt(np.mean(head[s : s + win] ** 2)))
             if rms > best_rms:
                 best, best_rms = s, rms
         res = await self._run(False, self._generate, head[best : best + win], None, "transcribe", False)

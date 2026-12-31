@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from ov_whisper.engine import SAMPLE_RATE, Engine, PriorityLock, _prune_blobs, _split_windows, _trim_silence
+from ov_whisper.engine import SAMPLE_RATE, Engine, PriorityLock, Result, _prune_blobs, _split_windows, _trim_silence
 
 
 def tone(seconds: float, amplitude: float = 0.2) -> np.ndarray:
@@ -119,6 +119,17 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
         self.engine = Engine.__new__(Engine)
         self.engine._lock = PriorityLock()
         self.engine._pipe = Mock()
+
+    async def test_empty_utterance_needs_no_inference(self):
+        self.engine._pipe.generate.return_value = Mock(texts=["speech"], language="en")
+        result = await self.engine.transcribe_short(silence(0), "tr")
+        self.assertEqual(result, Result(text="", language="tr"))
+        self.engine._pipe.generate.assert_not_called()
+
+    async def test_empty_audio_has_no_detected_language(self):
+        self.engine._pipe.generate.return_value = Mock(language="en")
+        self.assertIsNone(await self.engine.detect_language(silence(0)))
+        self.engine._pipe.generate.assert_not_called()
 
     async def test_cancelled_request_holds_lock_until_worker_finishes(self):
         worker = Future()
